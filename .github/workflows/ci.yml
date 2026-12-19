@@ -4,6 +4,8 @@ on:
     pull_request:
     push:
         branches: [main]
+    # post-deploy が作成する revert PR 用（GITHUB_TOKEN 起因の pull_request ではワークフローが起動しないため）
+    workflow_dispatch:
 
 permissions:
     contents: read

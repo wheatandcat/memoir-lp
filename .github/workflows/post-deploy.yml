@@ -1,12 +1,14 @@
 name: Post Deploy (Production)
 
 # Vercel の本番デプロイ完了後に本番URLを検証し、
-# 失敗した場合は該当コミットを自動 revert（→ Vercel が自動で再デプロイ）して Telegram に通知する。
+# 失敗した場合は該当コミットを revert する PR を作成して Telegram に通知する（マージは手動）。
 on:
     deployment_status:
 
 permissions:
-    contents: write
+    contents: write # revert ブランチの push
+    pull-requests: write # revert PR の作成
+    actions: write # revert ブランチで CI を起動（workflow_dispatch）
 
 # 本番検証は直列に実行する（revert 判定が競合しないように）
 concurrency:
@@ -32,8 +34,6 @@ jobs:
               with:
                   ref: ${{ github.event.deployment.sha }}
                   fetch-depth: 0
-                  # main への revert push 用。branch protection 有効時は保護を越えて push できるトークンが必要
-                  token: ${{ secrets.REVERT_TOKEN || github.token }}
 
             - uses: actions/setup-node@v4
               with:
@@ -74,37 +74,53 @@ jobs:
                   path: test-results/
                   retention-days: 7
 
-            # スモークテスト失敗時のみ revert する（バージョン不一致などではしない）
-            - name: Auto revert
+            # スモークテスト失敗時のみ revert PR を作成する（バージョン不一致などでは作らない）。マージは人が行う
+            - name: Create revert PR
               id: revert
               if: failure() && steps.smoke.outcome == 'failure'
+              env:
+                  GH_TOKEN: ${{ github.token }}
               run: |
                   git config user.name "github-actions[bot]"
                   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
                   git fetch origin main
-                  head_sha=$(git rev-parse origin/main)
                   subject=$(git log -1 --format=%s "${DEPLOY_SHA}")
+                  branch="auto-revert/${DEPLOY_SHA:0:7}"
 
-                  if [ "${head_sha}" != "${DEPLOY_SHA}" ]; then
-                    echo "result=skipped: main に新しいコミットがあるため自動revertしない" >> "$GITHUB_OUTPUT"
+                  # pipefail 下で grep -q が SIGPIPE を誘発しないよう、一度変数に入れてから判定する
+                  message=$(git log -1 --format=%B "${DEPLOY_SHA}")
+                  if grep -q '\[auto-revert\]' <<< "${message}"; then
+                    echo "result=作成せず: revert 後も失敗（コード以外の要因の可能性）" >> "$GITHUB_OUTPUT"
                     exit 0
                   fi
-                  if git log -1 --format=%B "${DEPLOY_SHA}" | grep -q '\[auto-revert\]'; then
-                    echo "result=skipped: 自動revert後も失敗（コード以外の要因の可能性）" >> "$GITHUB_OUTPUT"
+                  existing=$(gh pr list --head "${branch}" --state open --json url -q '.[0].url')
+                  if [ -n "${existing}" ]; then
+                    echo "result=既存のrevert PR: ${existing}" >> "$GITHUB_OUTPUT"
                     exit 0
                   fi
 
-                  git checkout -q -B main origin/main
+                  git checkout -q -B "${branch}" origin/main
                   if [ "$(git rev-list --parents -n 1 "${DEPLOY_SHA}" | wc -w)" -gt 2 ]; then
-                    git revert --no-commit -m 1 "${DEPLOY_SHA}"
+                    revert_args=(-m 1)
                   else
-                    git revert --no-commit "${DEPLOY_SHA}"
+                    revert_args=()
                   fi
-                  git commit -m "Revert \"${subject}\" [auto-revert]" \
-                    -m "本番スモークテストが失敗したため ${DEPLOY_SHA} を自動revertしました。" \
-                    -m "${RUN_URL}"
-                  git push origin main
-                  echo "result=reverted: $(git rev-parse --short HEAD) を main に push しました" >> "$GITHUB_OUTPUT"
+                  if ! git revert --no-commit "${revert_args[@]}" "${DEPLOY_SHA}"; then
+                    git revert --abort || true
+                    echo "result=作成せず: main との競合で revert できない（手動対応が必要）" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  title="Revert \"${subject}\" [auto-revert]"
+                  git commit -m "${title}" -m "本番スモークテストが失敗したため ${DEPLOY_SHA} を revert します。" -m "${RUN_URL}"
+                  git push -f origin "${branch}"
+
+                  pr_url=$(gh pr create --base main --head "${branch}" --title "${title}" --body "$(printf '%s\n' \
+                    "本番スモークテストが失敗したため、${DEPLOY_SHA} を revert します。" "" \
+                    "- 失敗したジョブ: ${RUN_URL}" \
+                    "- 内容を確認して問題なければ手動でマージしてください（マージ後に Vercel が再デプロイします）")")
+                  # GITHUB_TOKEN で作った PR では pull_request トリガーの CI が起動しないため、明示的に起動する
+                  gh workflow run ci.yml --ref "${branch}" || true
+                  echo "result=revert PR を作成: ${pr_url}" >> "$GITHUB_OUTPUT"
 
             - name: Notify Telegram
               if: always()
@@ -128,7 +144,7 @@ jobs:
                   else
                     text=$(printf '%s\n' "🚨 ${REPO} 本番検証NG" "${short_sha} ${subject}" \
                       "version確認: ${VERIFY_OUTCOME} / スモーク: ${SMOKE_OUTCOME}" \
-                      "revert: ${REVERT_RESULT:-なし}" "${RUN_URL}")
+                      "revert PR: ${REVERT_RESULT:-なし}" "${RUN_URL}")
                   fi
                   curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
                     --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
