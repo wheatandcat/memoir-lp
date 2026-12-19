@@ -1,9 +1,15 @@
 import Link from "next/link";
+import { useEffect } from "react";
 import { useRouter } from "next/router";
 
 const Page = () => {
     const router = useRouter();
     const { name } = router.query;
+
+    // 動作確認用: Preview スモークテストで止まることを確認するためにわざと壊す（マージしない）
+    useEffect(() => {
+        throw new Error("smoke-negative-check");
+    }, []);
 
     return (
         <div className="container pt-40 mx-auto text-center text-secondary-600">
