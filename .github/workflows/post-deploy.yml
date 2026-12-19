@@ -1,0 +1,152 @@
+name: Post Deploy (Production)
+
+# Vercel の本番デプロイ完了後に本番URLを検証し、
+# 失敗した場合は該当コミットを revert する PR を作成して Telegram に通知する（マージは手動）。
+on:
+    deployment_status:
+
+permissions:
+    contents: write # revert ブランチの push
+    pull-requests: write # revert PR の作成
+    actions: write # revert ブランチで CI を起動（workflow_dispatch）
+
+# 本番検証は直列に実行する（revert 判定が競合しないように）
+concurrency:
+    group: post-deploy-production
+    cancel-in-progress: false
+
+env:
+    PRODUCTION_URL: ${{ vars.PRODUCTION_URL || 'https://www.memoir-app.dev' }}
+
+jobs:
+    post-deploy:
+        name: post-deploy
+        if: >-
+            github.event.deployment_status.state == 'success' &&
+            startsWith(github.event.deployment.environment, 'Production')
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        env:
+            DEPLOY_SHA: ${{ github.event.deployment.sha }}
+            RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ github.event.deployment.sha }}
+                  fetch-depth: 0
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version-file: .node-version
+                  cache: yarn
+
+            - name: Install
+              run: yarn install --frozen-lockfile
+
+            - name: Install Playwright browser
+              run: yarn playwright install --with-deps chromium
+
+            # 本番URLが今回のコミットを配信しているか確認（エイリアス切替の遅延を考慮して待つ）
+            - name: Verify deployed version
+              id: verify
+              run: |
+                  for i in $(seq 1 20); do
+                    live_sha=$(curl -fsS -H 'Cache-Control: no-cache' "${PRODUCTION_URL}/api/version?ts=$(date +%s)" | jq -r '.sha // empty' || true)
+                    echo "attempt ${i}: live=${live_sha:-<none>} expected=${DEPLOY_SHA}"
+                    if [ "${live_sha}" = "${DEPLOY_SHA}" ]; then
+                      exit 0
+                    fi
+                    sleep 15
+                  done
+                  echo "::error::本番URLのコミットSHAがデプロイ対象と一致しませんでした"
+                  exit 1
+
+            - name: Run smoke test against production
+              id: smoke
+              run: yarn test:smoke
+              env:
+                  BASE_URL: ${{ env.PRODUCTION_URL }}
+
+            - uses: actions/upload-artifact@v7
+              if: failure()
+              with:
+                  name: playwright-report-production
+                  path: test-results/
+                  retention-days: 7
+
+            # スモークテスト失敗時のみ revert PR を作成する（バージョン不一致などでは作らない）。マージは人が行う
+            - name: Create revert PR
+              id: revert
+              if: failure() && steps.smoke.outcome == 'failure'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git fetch origin main
+                  subject=$(git log -1 --format=%s "${DEPLOY_SHA}")
+                  branch="auto-revert/${DEPLOY_SHA:0:7}"
+
+                  # pipefail 下で grep -q が SIGPIPE を誘発しないよう、一度変数に入れてから判定する
+                  message=$(git log -1 --format=%B "${DEPLOY_SHA}")
+                  if grep -q '\[auto-revert\]' <<< "${message}"; then
+                    echo "result=作成せず: revert 後も失敗（コード以外の要因の可能性）" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  existing=$(gh pr list --head "${branch}" --state open --json url -q '.[0].url')
+                  if [ -n "${existing}" ]; then
+                    echo "result=既存のrevert PR: ${existing}" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+
+                  git checkout -q -B "${branch}" origin/main
+                  if [ "$(git rev-list --parents -n 1 "${DEPLOY_SHA}" | wc -w)" -gt 2 ]; then
+                    revert_args=(-m 1)
+                  else
+                    revert_args=()
+                  fi
+                  if ! git revert --no-commit "${revert_args[@]}" "${DEPLOY_SHA}"; then
+                    git revert --abort || true
+                    echo "result=作成せず: main との競合で revert できない（手動対応が必要）" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  title="Revert \"${subject}\" [auto-revert]"
+                  git commit -m "${title}" -m "本番スモークテストが失敗したため ${DEPLOY_SHA} を revert します。" -m "${RUN_URL}"
+                  git push -f origin "${branch}"
+
+                  pr_url=$(gh pr create --base main --head "${branch}" --title "${title}" --body "$(printf '%s\n' \
+                    "本番スモークテストが失敗したため、${DEPLOY_SHA} を revert します。" "" \
+                    "- 失敗したジョブ: ${RUN_URL}" \
+                    "- 内容を確認して問題なければ手動でマージしてください（マージ後に Vercel が再デプロイします）")")
+                  # GITHUB_TOKEN で作った PR では pull_request トリガーの CI が起動しないため、明示的に起動する
+                  gh workflow run ci.yml --ref "${branch}" || true
+                  echo "result=revert PR を作成: ${pr_url}" >> "$GITHUB_OUTPUT"
+
+            - name: Notify Telegram
+              if: always()
+              env:
+                  TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+                  TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+                  JOB_STATUS: ${{ job.status }}
+                  VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+                  SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+                  REVERT_RESULT: ${{ steps.revert.outputs.result }}
+                  REPO: ${{ github.repository }}
+              run: |
+                  if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+                    echo "Telegram の secrets が未設定のため通知をスキップ"
+                    exit 0
+                  fi
+                  subject=$(git log -1 --format=%s "${DEPLOY_SHA}")
+                  short_sha=${DEPLOY_SHA:0:7}
+                  if [ "${JOB_STATUS}" = "success" ]; then
+                    text=$(printf '%s\n' "✅ ${REPO} 本番反映OK" "${short_sha} ${subject}" "${PRODUCTION_URL}")
+                  else
+                    text=$(printf '%s\n' "🚨 ${REPO} 本番検証NG" "${short_sha} ${subject}" \
+                      "version確認: ${VERIFY_OUTCOME} / スモーク: ${SMOKE_OUTCOME}" \
+                      "revert PR: ${REVERT_RESULT:-なし}" "${RUN_URL}")
+                  fi
+                  curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                    --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+                    --data-urlencode "text=${text}" \
+                    -o /dev/null

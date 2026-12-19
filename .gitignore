@@ -37,3 +37,8 @@ yarn-error.log*
 *.tsbuildinfo
 serviceAccount.json
 .envrc
+# playwright
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
