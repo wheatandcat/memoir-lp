@@ -1,0 +1,50 @@
+name: Smoke (Preview)
+
+# Vercel の Preview デプロイ完了時に、その Preview URL に対してスモークテストを実行する。
+# 結果はデプロイ対象コミットのチェックとして PR に表示されるので、branch protection の必須チェックに設定する。
+on:
+    deployment_status:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: smoke-preview-${{ github.event.deployment.sha }}
+    cancel-in-progress: true
+
+jobs:
+    smoke-preview:
+        name: smoke-preview
+        if: >-
+            github.event.deployment_status.state == 'success' &&
+            startsWith(github.event.deployment.environment, 'Preview')
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  ref: ${{ github.event.deployment.sha }}
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version-file: .node-version
+                  cache: yarn
+
+            - name: Install
+              run: yarn install --frozen-lockfile
+
+            - name: Install Playwright browser
+              run: yarn playwright install --with-deps chromium
+
+            - name: Run smoke test
+              run: yarn test:smoke
+              env:
+                  BASE_URL: ${{ github.event.deployment_status.environment_url || github.event.deployment_status.target_url }}
+                  VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: playwright-report-preview
+                  path: test-results/
+                  retention-days: 7

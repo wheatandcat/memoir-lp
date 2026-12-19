@@ -1,0 +1,136 @@
+name: Post Deploy (Production)
+
+# Vercel の本番デプロイ完了後に本番URLを検証し、
+# 失敗した場合は該当コミットを自動 revert（→ Vercel が自動で再デプロイ）して Telegram に通知する。
+on:
+    deployment_status:
+
+permissions:
+    contents: write
+
+# 本番検証は直列に実行する（revert 判定が競合しないように）
+concurrency:
+    group: post-deploy-production
+    cancel-in-progress: false
+
+env:
+    PRODUCTION_URL: ${{ vars.PRODUCTION_URL || 'https://www.memoir-app.dev' }}
+
+jobs:
+    post-deploy:
+        name: post-deploy
+        if: >-
+            github.event.deployment_status.state == 'success' &&
+            startsWith(github.event.deployment.environment, 'Production')
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        env:
+            DEPLOY_SHA: ${{ github.event.deployment.sha }}
+            RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  ref: ${{ github.event.deployment.sha }}
+                  fetch-depth: 0
+                  # main への revert push 用。branch protection 有効時は保護を越えて push できるトークンが必要
+                  token: ${{ secrets.REVERT_TOKEN || github.token }}
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version-file: .node-version
+                  cache: yarn
+
+            - name: Install
+              run: yarn install --frozen-lockfile
+
+            - name: Install Playwright browser
+              run: yarn playwright install --with-deps chromium
+
+            # 本番URLが今回のコミットを配信しているか確認（エイリアス切替の遅延を考慮して待つ）
+            - name: Verify deployed version
+              id: verify
+              run: |
+                  for i in $(seq 1 20); do
+                    live_sha=$(curl -fsS -H 'Cache-Control: no-cache' "${PRODUCTION_URL}/api/version?ts=$(date +%s)" | jq -r '.sha // empty' || true)
+                    echo "attempt ${i}: live=${live_sha:-<none>} expected=${DEPLOY_SHA}"
+                    if [ "${live_sha}" = "${DEPLOY_SHA}" ]; then
+                      exit 0
+                    fi
+                    sleep 15
+                  done
+                  echo "::error::本番URLのコミットSHAがデプロイ対象と一致しませんでした"
+                  exit 1
+
+            - name: Run smoke test against production
+              id: smoke
+              run: yarn test:smoke
+              env:
+                  BASE_URL: ${{ env.PRODUCTION_URL }}
+
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: playwright-report-production
+                  path: test-results/
+                  retention-days: 7
+
+            # スモークテスト失敗時のみ revert する（バージョン不一致などではしない）
+            - name: Auto revert
+              id: revert
+              if: failure() && steps.smoke.outcome == 'failure'
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git fetch origin main
+                  head_sha=$(git rev-parse origin/main)
+                  subject=$(git log -1 --format=%s "${DEPLOY_SHA}")
+
+                  if [ "${head_sha}" != "${DEPLOY_SHA}" ]; then
+                    echo "result=skipped: main に新しいコミットがあるため自動revertしない" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  if git log -1 --format=%B "${DEPLOY_SHA}" | grep -q '\[auto-revert\]'; then
+                    echo "result=skipped: 自動revert後も失敗（コード以外の要因の可能性）" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+
+                  git checkout -q -B main origin/main
+                  if [ "$(git rev-list --parents -n 1 "${DEPLOY_SHA}" | wc -w)" -gt 2 ]; then
+                    git revert --no-commit -m 1 "${DEPLOY_SHA}"
+                  else
+                    git revert --no-commit "${DEPLOY_SHA}"
+                  fi
+                  git commit -m "Revert \"${subject}\" [auto-revert]" \
+                    -m "本番スモークテストが失敗したため ${DEPLOY_SHA} を自動revertしました。" \
+                    -m "${RUN_URL}"
+                  git push origin main
+                  echo "result=reverted: $(git rev-parse --short HEAD) を main に push しました" >> "$GITHUB_OUTPUT"
+
+            - name: Notify Telegram
+              if: always()
+              env:
+                  TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+                  TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+                  JOB_STATUS: ${{ job.status }}
+                  VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+                  SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+                  REVERT_RESULT: ${{ steps.revert.outputs.result }}
+                  REPO: ${{ github.repository }}
+              run: |
+                  if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+                    echo "Telegram の secrets が未設定のため通知をスキップ"
+                    exit 0
+                  fi
+                  subject=$(git log -1 --format=%s "${DEPLOY_SHA}")
+                  short_sha=${DEPLOY_SHA:0:7}
+                  if [ "${JOB_STATUS}" = "success" ]; then
+                    text=$(printf '%s\n' "✅ ${REPO} 本番反映OK" "${short_sha} ${subject}" "${PRODUCTION_URL}")
+                  else
+                    text=$(printf '%s\n' "🚨 ${REPO} 本番検証NG" "${short_sha} ${subject}" \
+                      "version確認: ${VERIFY_OUTCOME} / スモーク: ${SMOKE_OUTCOME}" \
+                      "revert: ${REVERT_RESULT:-なし}" "${RUN_URL}")
+                  fi
+                  curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                    --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+                    --data-urlencode "text=${text}" \
+                    -o /dev/null
